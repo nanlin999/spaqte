@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "spaqte"
+version = "0.1.0"
+description = "Marginal spatial quantile treatment effects under spatial confounding (cross-fitted, doubly robust, convolution-smoothed)"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Nan Lin" }]
+requires-python = ">=3.9"
+dependencies = ["numpy>=1.22", "pandas>=1.4"]
+
+[project.optional-dependencies]
+plot = ["matplotlib>=3.5"]
+deep = ["torch>=2.0"]
+dev = ["pytest>=7", "matplotlib>=3.5"]
+
+[tool.setuptools.packages.find]
+where = ["src"]

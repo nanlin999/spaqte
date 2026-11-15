@@ -1,0 +1,27 @@
+# never commit data or results
+data/
+outputs/
+results/
+*.csv
+*.csv.gz
+*.dta
+*.DTA
+*.sav
+*.zip
+*.shp
+*.dbf
+*.shx
+*.parquet
+*.rds
+*.png
+*.pdf
+
+# python
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+dist/
+.venv/
+.pytest_cache/
+.DS_Store

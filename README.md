@@ -23,9 +23,9 @@ e.g. the change in the share of units below a clinical cut-off.
 The repository is private for now. With access:
 
 ```bash
-pip install "git+https://github.com/<owner>/spaqte.git"            # numpy + pandas only
-pip install "spaqte[plot] @ git+https://github.com/<owner>/spaqte.git"   # + matplotlib
-pip install "spaqte[deep] @ git+https://github.com/<owner>/spaqte.git"   # + torch (deep learner)
+pip install "git+https://github.com/nanlin999/spaqte.git"            # numpy + pandas only
+pip install "spaqte[plot] @ git+https://github.com/nanlin999/spaqte.git"   # + matplotlib
+pip install "spaqte[deep] @ git+https://github.com/nanlin999/spaqte.git"   # + torch (deep learner)
 ```
 
 For development, from a clone: `pip install -e ".[dev]"`, then `pytest`.

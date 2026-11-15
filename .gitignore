@@ -25,3 +25,6 @@ dist/
 .venv/
 .pytest_cache/
 .DS_Store
+
+# manuscript drafts (kept out of the repo until we decide to share them)
+doc/

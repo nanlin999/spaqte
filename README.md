@@ -98,7 +98,11 @@ for your own data, including longitude/latitude, clusters and survey weights).
 
 ## Practical guidance
 
-* **Bandwidth.** Larger bandwidths give smoother maps and keep more locations. Only points
+* **Bandwidth.** `spaqte.choose_bandwidth(...)` evaluates a grid of bandwidths by
+  leave-one-cluster-out cross-validation of the pseudo-outcome regression and by coverage
+  (share of clusters near a reliable local estimate). It recommends the CV minimizer, or,
+  when CV keeps decreasing (no detectable spatial variation at small scales), the smallest
+  bandwidth covering at least 85% of clusters. Larger bandwidths give smoother maps and keep more locations. Only points
   with at least `min_geff` effective clusters within the bandwidth are reported. Check
   that conclusions hold for two or three bandwidths.
 * **Local maps are exploratory** unless the uniform band excludes zero.

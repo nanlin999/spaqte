@@ -1,4 +1,4 @@
-"""Simulated data for examples and tests (no real data are shipped with the package).
+"""Simulated data for examples and tests.
 
 `simulate_clustered(n_clusters, units_per_cluster)` generates units in spatial clusters with
 * a smooth unmeasured spatial confounder u(s) that affects both treatment and outcome,

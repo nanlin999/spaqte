@@ -143,18 +143,12 @@ def _make_mlp(d_in: int, d_out: int, hidden: tuple[int, ...] = (128, 64),
     return nn.Sequential(*layers)
 
 
-def _train_val_split(n: int, val_frac: float, seed: int, groups=None):
-    """Random train/validation split; if `groups` is given, whole groups (e.g. survey
-    clusters) go to validation, so early stopping cannot reward memorising clusters."""
+def _train_val_split(n: int, val_frac: float, seed: int):
+    """Random train/validation split for early stopping."""
     rng = np.random.RandomState(seed)
-    if groups is None:
-        perm = rng.permutation(n)
-        n_val = max(1, int(n * val_frac))
-        return perm[:n_val], perm[n_val:]
-    ug = np.unique(groups)
-    val_g = rng.choice(ug, size=max(1, int(len(ug) * val_frac)), replace=False)
-    is_val = np.isin(groups, val_g)
-    return np.where(is_val)[0], np.where(~is_val)[0]
+    perm = rng.permutation(n)
+    n_val = max(1, int(n * val_frac))
+    return perm[:n_val], perm[n_val:]
 
 
 # ---------------------------------------------------------------------------
@@ -217,7 +211,7 @@ class DeepSPQR:
     def _unscale(self, u: np.ndarray) -> np.ndarray:
         return u * self.y_range_ + self.y_lo_
 
-    def fit(self, Z_np: np.ndarray, y: np.ndarray, groups=None):
+    def fit(self, Z_np: np.ndarray, y: np.ndarray):
         torch.manual_seed(self.seed)
         np.random.seed(self.seed)
         device = _device()
@@ -236,8 +230,8 @@ class DeepSPQR:
         M_grid, I_grid = _build_mspline_grid(self.K, self.GRID_RES, device)
         self.I_grid_ = I_grid  # keep for prediction
 
-        # train/val split (grouped if cluster labels are given)
-        val_idx, tr_idx = _train_val_split(len(y), self.val_frac, self.seed, groups)
+        # train/validation split for early stopping
+        val_idx, tr_idx = _train_val_split(len(y), self.val_frac, self.seed)
 
         Z_tr = torch.as_tensor(Z_std[tr_idx], dtype=torch.float32, device=device)
         y_tr = torch.as_tensor(y_sc[tr_idx], dtype=torch.float32, device=device)
@@ -332,7 +326,7 @@ class DeepPropensity:
         self.seed = seed
         self.net_ = None
 
-    def fit(self, Z_np: np.ndarray, y: np.ndarray, groups=None):
+    def fit(self, Z_np: np.ndarray, y: np.ndarray):
         torch.manual_seed(self.seed)
         np.random.seed(self.seed)
         device = _device()
@@ -343,7 +337,7 @@ class DeepPropensity:
         self.z_sd_[self.z_sd_ < 1e-12] = 1.0
         Z_std = (Z_np - self.z_mean_) / self.z_sd_
 
-        val_idx, tr_idx = _train_val_split(len(y), self.val_frac, self.seed, groups)
+        val_idx, tr_idx = _train_val_split(len(y), self.val_frac, self.seed)
 
         Z_tr = torch.as_tensor(Z_std[tr_idx], dtype=torch.float32, device=device)
         y_tr = torch.as_tensor(y[tr_idx], dtype=torch.float32, device=device)

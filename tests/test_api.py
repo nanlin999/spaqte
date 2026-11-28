@@ -8,15 +8,15 @@ import spaqte
 
 @pytest.fixture(scope="module")
 def data():
-    return spaqte.simulate_clustered(n_clusters=200, units_per_cluster=10, seed=3)
+    return spaqte.simulate_example(n=2000, seed=3)
 
 
 @pytest.fixture(scope="module")
 def fit(data):
     return spaqte.fit_spatial_qte(
         data.y, data.treatment, data[["x1", "x2", "x3"]], data[["x_km", "y_km"]],
-        groups=data.cluster, taus=[0.25, 0.5, 0.75], dist_thresholds=[-2.0],
-        bandwidth=90, n_splits=1, local_bootstrap=50, n_multiplier=300, verbose=False)
+        taus=[0.25, 0.5, 0.75], dist_thresholds=[-2.0],
+        bandwidth=90, n_splits=1, n_multiplier=300, verbose=False)
 
 
 def test_output_structure(fit):
@@ -25,8 +25,9 @@ def test_output_structure(fit):
         assert col in fit.global_qte
     assert np.all(fit.global_qte.band_hi >= fit.global_qte.ci_hi)
     assert len(fit.mean_effect) == 1 and len(fit.dist_effect) == 1
-    assert fit.local_qte is not None and {"x", "y", "n_eff", "g_eff"} <= set(fit.local_qte.columns)
-    assert fit.local_qte.g_eff.min() >= 25
+    assert fit.local_qte is not None and {"x", "y", "n_eff"} <= set(fit.local_qte.columns)
+    assert fit.local_qte.n_eff.min() >= 150
+    assert np.all(fit.local_qte.band_hi >= fit.local_qte.ci_hi)
     assert isinstance(fit.summary(), str)
 
 
@@ -42,6 +43,13 @@ def test_adjustment_matters(data, fit):
     assert abs(est) < abs(naive) / 2           # the design is strongly confounded
 
 
+def test_choose_bandwidth(data):
+    h, table = spaqte.choose_bandwidth(data.y, data.treatment, data[["x1", "x2", "x3"]],
+                                       data[["x_km", "y_km"]], grid=[60, 90, 150],
+                                       max_eval=300, verbose=False)
+    assert h in (60, 90, 150) and table.recommended.sum() == 1
+
+
 def test_input_validation(data):
     with pytest.raises(ValueError):
         spaqte.fit_spatial_qte(data.y, data.treatment + 1, data[["x1"]], data[["x_km", "y_km"]],
@@ -52,5 +60,5 @@ def test_input_validation(data):
 def test_deep_learner_runs(data):
     res = spaqte.fit_spatial_qte(
         data.y, data.treatment, data[["x1", "x2", "x3"]], data[["x_km", "y_km"]],
-        groups=data.cluster, taus=[0.5], local=False, learner="deep", n_splits=1, verbose=False)
+        taus=[0.5], local=False, learner="deep", n_splits=1, verbose=False)
     assert np.isfinite(res.global_qte.estimate).all()

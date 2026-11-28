@@ -5,6 +5,9 @@
 `spaqte` estimates how a binary treatment shifts the *whole distribution* of a continuous
 outcome, not just its mean, and how that shift varies across space. It adjusts for
 measured covariates and for unmeasured confounders that vary smoothly over space.
+It implements the method of the accompanying paper, which assumes independent units
+(the spatial surfaces are treated as fixed), and contains the code to reproduce the
+paper's simulation study (`simulations/`).
 
 For each quantile level τ it reports the **marginal quantile treatment effect**
 
@@ -33,28 +36,28 @@ For development, from a clone: `pip install -e ".[dev]"`, then `pytest`.
 ```python
 import spaqte
 
-df = spaqte.simulate_clustered(n_clusters=400, units_per_cluster=10)   # example data
+df = spaqte.simulate_example(n=4000)       # example data
 
 res = spaqte.fit_spatial_qte(
     y=df["y"], treatment=df["treatment"],
     X=df[["x1", "x2", "x3"]],              # pre-treatment covariates
     coords=df[["x_km", "y_km"]],           # planar coordinates
-    groups=df["cluster"],                  # sampling clusters (optional)
     dist_thresholds=[-2.0],                # cut-offs for distribution effects
     bandwidth=80,                          # local kernel radius, in coords units
 )
 print(res.summary())
 res.global_qte      # tau, estimate, se, ci_lo, ci_hi, band_lo, band_hi
-res.local_qte       # x, y, tau, estimate, se, ci, band, n_eff, g_eff
+res.local_qte       # x, y, tau, estimate, se, ci, band, n_eff
 res.plot_global(); res.plot_local(0.5)
 ```
 
 See `examples/quickstart.py` (simulated data) and `examples/your_own_data.py` (a template
-for your own data, including longitude/latitude, clusters and survey weights).
+for your own data, including longitude/latitude).
 
 ## When is the estimate causal?
 
-1. **No interference.** A unit's outcome depends only on its own treatment.
+1. **Independent units, no interference.** Units are independent draws, and a unit's
+   outcome depends only on its own treatment.
 2. **No unmeasured confounding given covariates and location.** Unmeasured confounders are
    allowed if they are (smooth) functions of location: location enters both nuisance models.
 3. **Overlap within locations.** Treatment must vary among units at the same place. Areas
@@ -72,12 +75,9 @@ for your own data, including longitude/latitude, clusters and survey weights).
   errors from the same equation.
 * **Local surfaces.** Pseudo-outcomes are regressed on location by local linear regression
   with a radial kernel of radius `bandwidth`.
-* **Clustered and weighted data.** With `groups`, cross-fitting folds and penalty selection
-  hold out whole clusters (otherwise flexible models can memorize cluster-level treatment
-  shares), and standard errors are cluster-robust. `weights` are used throughout.
-* **Uncertainty.** Pointwise 95% intervals and uniform 95% bands, over quantile levels
-  (global) and over quantile levels × locations (local). Local bands use a cluster bootstrap
-  (`local_bootstrap`). Results are aggregated over several random sample splits.
+* **Uncertainty.** Influence-function standard errors, pointwise 95% intervals and Gaussian
+  multiplier uniform 95% bands, over quantile levels (global) and over quantile levels ×
+  locations (local). Results are aggregated over several random sample splits.
 
 ## Main options
 
@@ -88,26 +88,30 @@ for your own data, including longitude/latitude, clusters and survey weights).
 | `local`, `local_taus` | estimate local surfaces, and at which levels | True; 0.10, 0.25, 0.50, 0.75 |
 | `bandwidth` | local kernel radius (coords units) | 20% of the larger extent |
 | `eval_points`, `grid_step` | where to evaluate local surfaces | grid, spacing bandwidth/3 |
-| `min_neff`, `min_geff`, `max_l1` | reliability filters for local points | 150, 25, 1.5 |
+| `min_neff`, `max_l1` | reliability filters for local points | 150, 1.5 |
 | `learner` | `"ridge"` (numpy) or `"deep"` (torch) | `"ridge"` |
 | `n_folds`, `n_splits` | cross-fitting folds; random splits aggregated | 5, 5 |
-| `lam_ps`, `lam_out` | ridge penalties | chosen by grouped CV |
-| `local_bootstrap` | bootstrap draws for local SEs and bands (0 = influence-function) | 200 |
+| `lam_ps`, `lam_out` | ridge penalties | chosen by CV |
+| `n_multiplier` | multiplier draws for the uniform bands | 1000 |
 
 ## Practical guidance
 
 * **Bandwidth.** `spaqte.choose_bandwidth(...)` evaluates a grid of bandwidths by
-  leave-one-cluster-out cross-validation of the pseudo-outcome regression and by coverage
-  (share of clusters near a reliable local estimate). It recommends the CV minimizer, or,
-  when CV keeps decreasing (no detectable spatial variation at small scales), the smallest
-  bandwidth covering at least 85% of clusters. Larger bandwidths give smoother maps and keep more locations. Only points
-  with at least `min_geff` effective clusters within the bandwidth are reported. Check
-  that conclusions hold for two or three bandwidths.
+  leave-one-out cross-validation of the pseudo-outcome regression and by coverage (share of
+  units near a reliable local estimate). It recommends the CV minimizer, or, when CV keeps
+  decreasing (no detectable spatial variation at small scales), the smallest bandwidth
+  covering at least 85% of units. Larger bandwidths give smoother maps and keep more
+  locations. Check that conclusions hold for two or three bandwidths.
 * **Local maps are exploratory** unless the uniform band excludes zero.
 * **Sample size.** Global effects need a few thousand units; reliable local surfaces need
-  many clusters within each bandwidth.
+  many units within each bandwidth.
 * **Deep learner.** Use it as a robustness check against the ridge learner when samples
   are large (tens of thousands). Agreement between learners is reassuring.
+
+## Reproducing the simulations
+
+The `simulations/` folder contains the simulation designs and scripts behind Section 6
+and Figure 1 of the paper; see `simulations/README.md`.
 
 ## Citation
 

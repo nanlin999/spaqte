@@ -58,21 +58,14 @@ def _deep_features(X, S, use_location=True, resolutions=(3, 5, 7)):
 
 def crossfit(Y, T, X, S, use_location=True, K=2, rng=None, n_thresholds=25,
              lam_out=1.0, lam_ps=1.0, clip=0.02, learner="ridge",
-             groups=None, interactions=True, deep_kw=None) -> CrossFit:
-    """groups: optional cluster labels; if given, whole clusters are assigned to folds
-    (grouped cross-fitting), so no cluster contributes to both training and evaluation."""
+             interactions=True, deep_kw=None) -> CrossFit:
+    """Cross-fit the propensity and outcome models over K random folds of the units."""
     rng = np.random.default_rng() if rng is None else rng
     deep_kw = {} if deep_kw is None else deep_kw
     n = len(Y)
-    if groups is None:
-        perm = rng.permutation(n)
-        fold_id = np.empty(n, dtype=int)
-        fold_id[perm] = np.arange(n) % K
-    else:
-        ug, inv = np.unique(groups, return_inverse=True)
-        gfold = np.empty(len(ug), dtype=int)
-        gfold[rng.permutation(len(ug))] = np.arange(len(ug)) % K
-        fold_id = gfold[inv]
+    perm = rng.permutation(n)
+    fold_id = np.empty(n, dtype=int)
+    fold_id[perm] = np.arange(n) % K
     folds = []
     pi1_all = np.empty(n)
     for k in range(K):
@@ -94,14 +87,12 @@ def crossfit(Y, T, X, S, use_location=True, K=2, rng=None, n_thresholds=25,
             from .deep_nuisance import DeepPropensity, DeepSPQR
             Ztr = _deep_features(X[tr], S[tr], use_location)
             Zte = _deep_features(X[te], S[te], use_location)
-            g_tr = None if groups is None else np.asarray(groups)[tr]
-            ps = DeepPropensity(seed=42 + k, **deep_kw).fit(Ztr, T[tr].astype(float), groups=g_tr)
+            ps = DeepPropensity(seed=42 + k, **deep_kw).fit(Ztr, T[tr].astype(float))
             pi1 = np.clip(ps.predict_proba(Zte), clip, 1 - clip)
             knots, cdfs = [], []
             for t in (0, 1):
                 m = T[tr] == t
-                dr = DeepSPQR(seed=42 + k + 2 * t, **deep_kw).fit(
-                    Ztr[m], Y[tr][m], groups=None if g_tr is None else g_tr[m])
+                dr = DeepSPQR(seed=42 + k + 2 * t, **deep_kw).fit(Ztr[m], Y[tr][m])
                 kn, cd = dr.predict_cdf_at_thresholds(Zte)
                 knots.append(kn)
                 cdfs.append(cd)
@@ -179,28 +170,6 @@ def phi_at(cf: CrossFit, t: int, q: float, b: float | None) -> np.ndarray:
         out[fp.idx] = r * (ind - mu) + mu
     return out
 
-
-def phi_matrix(cf: CrossFit, t: int, mask: np.ndarray, grid: np.ndarray, b: float,
-               gh: int = 10) -> tuple[np.ndarray, np.ndarray]:
-    """Smoothed pseudo-outcomes phi^b_{t,i}(y) on `grid` for the units with mask[i] True.
-
-    Returns (rows, P) with P[j, g] = phi^b_{t, rows[j]}(grid[g]).  Used for the local
-    cluster bootstrap, where only units inside the kernel window matter."""
-    z, wz = hermegauss(gh)
-    wz = wz / wz.sum()
-    rows_all, parts = [], []
-    shifted = (grid[:, None] - b * z[None, :]).ravel()
-    for fp in cf.folds:
-        m = mask[fp.idx]
-        if not np.any(m):
-            continue
-        rows = fp.idx[m]
-        r = _r(cf, t, rows, fp.pi1[m])
-        mub = interp_rows(fp.knots[t], fp.cdf[t][m], shifted).reshape(len(rows), len(grid), gh) @ wz
-        ind = norm_cdf((grid[None, :] - cf.Y[rows, None]) / b)
-        parts.append(r[:, None] * (ind - mub) + mub)
-        rows_all.append(rows)
-    return np.concatenate(rows_all), np.vstack(parts)
 
 
 def invert_curve(grid: np.ndarray, F: np.ndarray, tau: float) -> float:

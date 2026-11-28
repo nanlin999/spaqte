@@ -2,26 +2,24 @@
 
     python examples/quickstart.py
 
-The simulated data have an unmeasured spatial confounder, clustered sampling, and a
-treatment effect concentrated in the middle of the outcome distribution.
+The simulated units are independent, with an unmeasured spatial confounder and a treatment
+effect concentrated in the middle of the outcome distribution.
 """
 import numpy as np
 
 import spaqte
 
-df = spaqte.simulate_clustered(n_clusters=400, units_per_cluster=10, seed=0)
+df = spaqte.simulate_example(n=4000, seed=0)
 
 # optional: data-driven choice of the spatial bandwidth (km)
 h, table = spaqte.choose_bandwidth(df["y"], df["treatment"], df[["x1", "x2", "x3"]],
-                                   df[["x_km", "y_km"]], groups=df["cluster"],
-                                   grid=[40, 60, 80, 120, 160])
+                                   df[["x_km", "y_km"]], grid=[40, 60, 80, 120, 160])
 
 res = spaqte.fit_spatial_qte(
     y=df["y"],
     treatment=df["treatment"],
     X=df[["x1", "x2", "x3"]],
     coords=df[["x_km", "y_km"]],          # planar coordinates (km)
-    groups=df["cluster"],                 # clusters: held out together; cluster-robust SEs
     taus=np.round(np.arange(0.05, 0.951, 0.05), 2),
     dist_thresholds=[-2.0],               # report P{Y(1) <= -2} - P{Y(0) <= -2}
     bandwidth=h,                          # local kernel radius, km

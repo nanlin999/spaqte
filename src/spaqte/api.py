@@ -2,7 +2,7 @@
 
 Estimates marginal (spatial) quantile treatment effects of a binary treatment on a
 continuous outcome, adjusting for measured covariates X and for unmeasured confounders
-that vary smoothly over space (through location in both nuisance models):
+that are smooth functions of location (through location in both nuisance models):
 
 * global QTE        Theta(tau) = q1(tau) - q0(tau), with pointwise CIs and a uniform band
 * mean effect       E[Y(1)] - E[Y(0)] (AIPW)
@@ -10,9 +10,10 @@ that vary smoothly over space (through location in both nuisance models):
 * local QTE surfaces    theta(tau; s) and local D(y; s) on a grid of locations, with
                         pointwise CIs and uniform bands over (tau, s)
 
-Estimation: cross-fitted, doubly robust, convolution-smoothed pseudo-outcomes; nuisance
-models with a multi-resolution spatial basis; cross-fitting and penalty selection hold out
-whole clusters (`groups`); survey weights and cluster-robust uncertainty are supported.
+Estimation follows the paper: cross-fitted, doubly robust, convolution-smoothed
+pseudo-outcomes, localized in space by local linear regression; influence-function
+standard errors and Gaussian multiplier bands.  Units are assumed to be independent draws
+(with the spatial surfaces treated as fixed), as in the paper's theory.
 """
 from __future__ import annotations
 
@@ -22,8 +23,8 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 
-from .estimators import cdf_curves, crossfit, invert_curve, phi_at, phi_matrix
-from .nuisance import Features, RidgeLogit, invert_rows
+from .estimators import cdf_curves, crossfit, invert_curve, phi_at
+from .nuisance import Features, RidgeLogit
 
 __all__ = ["fit_spatial_qte", "SpatialQTEResult", "project_lonlat"]
 
@@ -41,29 +42,26 @@ def project_lonlat(lon, lat):
     return np.column_stack([x, y])
 
 
-def _local_weights(S, s0, h, sw):
-    """Local linear equivalent-kernel weights (radial Epanechnikov kernel x weights)."""
+def _local_weights(S, s0, h):
+    """Local linear equivalent-kernel weights with a radial Epanechnikov kernel."""
     U = (S - s0) / h
-    k = np.clip(1 - (U ** 2).sum(1), 0, None) * sw
+    k = np.clip(1 - (U ** 2).sum(1), 0, None)
     D = np.column_stack([np.ones(len(S)), S - s0])
     M = (D * k[:, None]).T @ D
     W = np.linalg.pinv(M) @ (D * k[:, None]).T
     return W[0], W, D, k
 
 
-def _se(v, g, G):
-    cs = np.bincount(g, weights=v, minlength=G)
-    return float(np.sqrt(G / max(G - 1, 1) * np.sum(cs ** 2))), cs
+def _se(v):
+    """Standard error of a linear statistic sum_i v_i with independent units."""
+    n = len(v)
+    return float(np.sqrt(n / max(n - 1, 1) * np.sum(v ** 2)))
 
 
-def _g_eff(w, g, G):
-    return float(1.0 / np.sum(np.bincount(g, weights=w, minlength=G) ** 2))
-
-
-def _select_lambda(y, X, S, g, grid=(3, 10, 30, 100, 300, 1000, 3000), K=5, seed=0):
-    """Ridge penalty by grouped K-fold CV log-loss (whole groups held out)."""
+def _select_lambda(y, X, S, grid=(3, 10, 30, 100, 300, 1000, 3000), K=5, seed=0):
+    """Ridge penalty by K-fold cross-validated log-loss."""
     rng = np.random.default_rng(seed)
-    fold = (rng.permutation(g.max() + 1) % K)[g]
+    fold = rng.permutation(len(y)) % K
     best, best_loss = grid[0], np.inf
     for lam in grid:
         p = np.empty(len(y))
@@ -77,6 +75,31 @@ def _select_lambda(y, X, S, g, grid=(3, 10, 30, 100, 300, 1000, 3000), K=5, seed
         if loss < best_loss:
             best, best_loss = lam, loss
     return float(best)
+
+
+def _min_dist(points, cand, chunk=500):
+    """Distance from each candidate to the nearest point."""
+    out = np.empty(len(cand))
+    for i in range(0, len(cand), chunk):
+        c = cand[i:i + chunk]
+        out[i:i + chunk] = np.sqrt(((c[:, None, :] - points[None, :, :]) ** 2).sum(-1)).min(1)
+    return out
+
+
+def _multiplier_crit(blocks, n, n_draws, rng, chunk=100):
+    """95% quantile of max_r |sum_i xi_i v_ri| over all rows r, with xi_i ~ N(0, 1).
+
+    `blocks` is a list of (idx, V): row vectors that are nonzero only on `idx`, stored as
+    the columns of V (len(idx) x k).  Standardized rows give a Gaussian multiplier band."""
+    maxes = []
+    for start in range(0, n_draws, chunk):
+        b = min(chunk, n_draws - start)
+        xi = rng.standard_normal((b, n))
+        m = np.zeros(b)
+        for idx, V in blocks:
+            m = np.maximum(m, np.abs(xi[:, idx] @ V).max(1))
+        maxes.append(m)
+    return float(np.quantile(np.concatenate(maxes), 0.95))
 
 
 def _median_aggregate(rows, keys, est, se):
@@ -103,9 +126,9 @@ class SpatialQTEResult:
     mean_effect : DataFrame columns estimate, se, ci_lo, ci_hi
     dist_effect : DataFrame columns threshold, estimate, se, ci_lo, ci_hi, F0, F1
     local_qte : DataFrame or None  columns x, y, tau, estimate, se, ci_lo, ci_hi, band_lo,
-                band_hi, n_eff, g_eff   (x, y in the units of `coords`)
+                band_hi, n_eff   (x, y in the units of `coords`)
     local_dist : DataFrame or None  same for the local distribution effect
-    settings : dict  bandwidths, penalties, sample sizes, critical values, timings
+    settings : dict  bandwidths, penalties, sample size, critical values, timings
     """
     global_qte: pd.DataFrame
     mean_effect: pd.DataFrame
@@ -116,7 +139,7 @@ class SpatialQTEResult:
 
     def summary(self) -> str:
         s = self.settings
-        L = [f"Spatial QTE fit: n = {s['n']}, groups = {s['n_groups']}, learner = {s['learner']}, "
+        L = [f"Spatial QTE fit: n = {s['n']}, learner = {s['learner']}, "
              f"splits = {s['n_splits']}, folds = {s['n_folds']}",
              f"smoothing b = {s['b']:.4g}; local bandwidth h = {s['bandwidth']:.4g} (coords units); "
              f"penalties: propensity {s['lam_ps']:g}, outcome {s['lam_out']:g}", ""]
@@ -136,7 +159,7 @@ class SpatialQTEResult:
             sig = ((z.band_lo > 0) | (z.band_hi < 0)).sum()
             L.append(f"Local surfaces: {z[['x', 'y']].drop_duplicates().shape[0]} locations x "
                      f"{z.tau.nunique()} quantile levels; uniform band excludes 0 at {sig} (tau, s) pairs; "
-                     f"median effective clusters {z.g_eff.median():.0f}")
+                     f"median effective sample size {z.n_eff.median():.0f}")
         return "\n".join(L)
 
     def plot_global(self, ax=None):
@@ -175,14 +198,14 @@ class SpatialQTEResult:
 # ----------------------------------------------------------------------------
 # main entry point
 # ----------------------------------------------------------------------------
-def fit_spatial_qte(y, treatment, X, coords, *, groups=None, weights=None,
+def fit_spatial_qte(y, treatment, X, coords, *,
                     taus=None, dist_thresholds=None,
                     local=True, local_taus=(0.10, 0.25, 0.50, 0.75), local_dist_threshold=None,
                     bandwidth=None, eval_points=None, grid_step=None,
-                    min_neff=150, min_geff=25, max_l1=1.5,
+                    min_neff=150, max_l1=1.5,
                     learner="ridge", n_folds=5, n_splits=5, lam_ps=None, lam_out=None,
                     n_thresholds=25, smoothing_scale=1.0, clip=0.02,
-                    local_bootstrap=200, n_multiplier=2000, deep_options=None,
+                    n_multiplier=1000, deep_options=None,
                     seed=0, verbose=True) -> SpatialQTEResult:
     """Estimate marginal spatial quantile treatment effects.
 
@@ -193,36 +216,29 @@ def fit_spatial_qte(y, treatment, X, coords, *, groups=None, weights=None,
     X : (n, p) covariates (numeric; encode categories as dummies). Do not include variables
         that may be affected by the treatment.
     coords : (n, 2) planar coordinates of each unit's location (e.g. km; use `project_lonlat`
-        for longitude/latitude). Units in the same cluster may share coordinates.
-    groups : (n,) optional cluster labels (e.g. survey PSUs, villages). Cross-fitting and
-        penalty selection hold out whole groups, and standard errors are cluster-robust.
-        Default: every unit is its own group.
-    weights : (n,) optional sampling weights (e.g. survey weights).
+        for longitude/latitude).
     taus : quantile levels for the global QTE (default 0.05, 0.10, ..., 0.95).
     dist_thresholds : outcome values y at which to report D(y) = F1(y) - F0(y).
     local : estimate local surfaces theta(tau; s).
     local_taus : quantile levels for the local surfaces.
     local_dist_threshold : threshold for the local distribution effect D(y; s)
         (default: first entry of dist_thresholds, if any).
-    bandwidth : local kernel radius in coords units (default: 20% of the larger extent).
+    bandwidth : local kernel radius h in coords units (default: 20% of the larger extent).
     eval_points : (m, 2) locations (coords units) for the local surfaces; default is a regular
-        grid with spacing `grid_step` (default bandwidth/3), restricted to reliable points.
-    min_neff, min_geff, max_l1 : reliability filters for local points: minimum effective
-        sample size 1/sum(w^2), minimum effective number of groups, and maximum sum|w| of the
-        local linear weights (guards against extrapolation at edges).
+        grid with spacing `grid_step` (default bandwidth/3) near the data.
+    min_neff, max_l1 : reliability filters for local points: minimum effective sample size
+        1/sum(w^2) and maximum sum|w| of the local linear weights (the latter guards against
+        extrapolation at the edges of the domain).
     learner : "ridge" (numpy only) or "deep" (requires torch).
     n_folds, n_splits : cross-fitting folds, and number of random sample splits to aggregate
         (median, with split-variability adjustment).
-    lam_ps, lam_out : ridge penalties for the propensity and outcome models (default: grouped CV).
+    lam_ps, lam_out : ridge penalties for the propensity and outcome models (default: CV).
     n_thresholds : thresholds used by the distribution-regression outcome model.
     smoothing_scale : multiplier for the convolution-smoothing bandwidth
         b = smoothing_scale * IQR(y)/1.349 * n^(-1/3).
     clip : propensity scores are truncated to [clip, 1 - clip].
-    local_bootstrap : cluster (Bayesian) bootstrap draws for local SEs and uniform bands
-        (0 = use influence-function SEs and a Gaussian multiplier band instead).
-    n_multiplier : multiplier draws for the global uniform band.
-    deep_options : dict passed to the deep learners (e.g. hidden=(64, 32), dropout=0.2,
-        weight_decay=1e-3).
+    n_multiplier : Gaussian multiplier draws for the uniform bands.
+    deep_options : dict passed to the deep learners (e.g. hidden=(64, 32), dropout=0.2).
     seed : random seed.  verbose : print progress.
 
     Returns
@@ -243,10 +259,7 @@ def fit_spatial_qte(y, treatment, X, coords, *, groups=None, weights=None,
         raise ValueError("treatment must be binary (0/1)")
     if np.isnan(Y).any() or np.isnan(X).any() or np.isnan(C).any():
         raise ValueError("missing values are not allowed; impute or drop them first")
-    g = np.arange(n) if groups is None else np.unique(np.asarray(groups), return_inverse=True)[1]
-    G = int(g.max() + 1)
-    sw = np.ones(n) if weights is None else np.asarray(weights, float)
-    a = sw / sw.sum()
+    a = np.full(n, 1.0 / n)
     taus = np.round(np.arange(0.05, 0.951, 0.05), 2) if taus is None else np.asarray(taus, float)
     dist_thresholds = [] if dist_thresholds is None else list(dist_thresholds)
     local_taus = np.asarray(local_taus, float)
@@ -267,61 +280,65 @@ def fit_spatial_qte(y, treatment, X, coords, *, groups=None, weights=None,
 
     if learner == "ridge":
         if lam_ps is None:
-            lam_ps = _select_lambda(T.astype(float), X, S, g, seed=seed)
+            lam_ps = _select_lambda(T.astype(float), X, S, seed=seed)
         if lam_out is None:
             XT = np.column_stack([X, T])
-            lams = [_select_lambda((Y <= c).astype(float), XT, S, g, seed=seed)
+            lams = [_select_lambda((Y <= c).astype(float), XT, S, seed=seed)
                     for c in np.quantile(Y, [0.25, 0.5, 0.75])]
             lam_out = float(np.exp(np.mean(np.log(lams))))
     else:
         lam_ps = lam_out = float("nan")
     if verbose:
-        print(f"[spaqte] n = {n}, groups = {G}, learner = {learner}, penalties: "
+        print(f"[spaqte] n = {n}, learner = {learner}, penalties: "
               f"propensity {lam_ps:g}, outcome {lam_out:g}")
 
     # local evaluation points
     pts = np.zeros((0, 2))
     if local:
-        gc = pd.DataFrame(S).groupby(g).mean().to_numpy()
         if eval_points is None:
             st = grid_step / span
             g1 = np.arange(0, S[:, 0].max() + 1e-9, st)
             g2 = np.arange(0, S[:, 1].max() + 1e-9, st)
             cand = np.array([(u, v) for v in g2 for u in g1])
-            dmin = np.array([np.min(np.linalg.norm(gc - c, axis=1)) for c in cand])
-            cand = cand[dmin < 1.5 * st]
+            locs = np.unique(np.round(S, 6), axis=0)
+            if len(locs) > 5000:
+                locs = locs[np.random.default_rng(seed).choice(len(locs), 5000, replace=False)]
+            cand = cand[_min_dist(locs, cand) < 1.5 * st]
         else:
             cand = (np.asarray(eval_points, float) - lo) / span
         keep = []
         for c in cand:
-            w = _local_weights(S, c, h, sw)[0]
-            keep.append(np.abs(w).sum() <= max_l1 and 1 / np.sum(w ** 2) >= min_neff
-                        and _g_eff(w, g, G) >= min_geff)
+            w = _local_weights(S, c, h)[0]
+            keep.append(np.abs(w).sum() <= max_l1 and 1 / np.sum(w ** 2) >= min_neff)
         pts = cand[np.array(keep, bool)] if len(cand) else cand
         if verbose:
             print(f"[spaqte] local surfaces: {len(pts)} of {len(cand)} candidate locations pass "
                   f"the reliability filters (bandwidth {bandwidth:g})")
 
     kw = dict(K=n_folds, n_thresholds=n_thresholds, lam_out=lam_out, lam_ps=lam_ps, learner=learner,
-              groups=g, interactions=False, clip=clip, deep_kw=deep_options or {})
+              interactions=False, clip=clip, deep_kw=deep_options or {})
     out = {k: [] for k in ("global", "mean", "dist", "local", "localD")}
     crits = []
     for r in range(n_splits):
         rng = np.random.default_rng(seed + 1000 + r)
         cf = crossfit(Y, T, X, S, use_location=True, rng=rng, **kw)
         res = {k: [] for k in out}
-        mult = {"global": [], "local": [], "localD": []}
+        blocks = {"global": [], "local": [], "localD": []}
 
+        # global QTE
         cur = {t: cdf_curves(cf, a, t, ygrid, b) for t in (0, 1)}
+        gcols = []
         for tau in taus:
             q = {t: invert_curve(ygrid, cur[t]["drs"], tau) for t in (0, 1)}
             f = {t: max(np.interp(q[t], ygrid, cur[t]["dens"]), 1e-8) for t in (0, 1)}
             p1, p0 = phi_at(cf, 1, q[1], b), phi_at(cf, 0, q[0], b)
-            psi = -(p1 - a @ p1) / f[1] + (p0 - a @ p0) / f[0]
-            se, cs = _se(a * psi, g, G)
+            v = a * (-(p1 - a @ p1) / f[1] + (p0 - a @ p0) / f[0])
+            se = _se(v)
             res["global"].append(dict(tau=tau, estimate=q[1] - q[0], se=se, q0=q[0], q1=q[1]))
-            mult["global"].append(cs / se)
+            gcols.append(v / se)
+        blocks["global"].append((np.arange(n), np.column_stack(gcols)))
 
+        # mean effect (AIPW)
         phi = {}
         for t in (0, 1):
             o = np.empty(n)
@@ -333,76 +350,43 @@ def fit_spatial_qte(y, treatment, X, coords, *, groups=None, weights=None,
             phi[t] = o
         dl = phi[1] - phi[0]
         est = a @ dl
-        res["mean"].append(dict(key=0, estimate=est, se=_se(a * (dl - est), g, G)[0]))
+        res["mean"].append(dict(key=0, estimate=est, se=_se(a * (dl - est))))
 
+        # global distribution effects
         for yv in dist_thresholds:
             p1, p0 = phi_at(cf, 1, yv, b), phi_at(cf, 0, yv, b)
             dl = p1 - p0
             est = a @ dl
-            res["dist"].append(dict(threshold=yv, estimate=est, se=_se(a * (dl - est), g, G)[0],
+            res["dist"].append(dict(threshold=yv, estimate=est, se=_se(a * (dl - est)),
                                     F0=a @ p0, F1=a @ p1))
 
-        if len(pts):
-            if local_bootstrap:
-                xi = rng.exponential(1.0, size=(local_bootstrap, G))
-                ybg = np.linspace(ygrid[0], ygrid[-1], 200)
-                maxdev = {"local": np.zeros(local_bootstrap), "localD": np.zeros(local_bootstrap)}
-            for pid, s0 in enumerate(pts):
-                w, W, Dm, kern = _local_weights(S, s0, h, sw)
-                diag = dict(n_eff=float(1 / np.sum(w ** 2)), g_eff=_g_eff(w, g, G))
-                curl = {t: cdf_curves(cf, w, t, ygrid, b) for t in (0, 1)}
-                recs = []
-                for tau in local_taus:
-                    q = {t: invert_curve(ygrid, curl[t]["drs"], tau) for t in (0, 1)}
-                    f = {t: max(np.interp(q[t], ygrid, curl[t]["dens"]), 1e-8) for t in (0, 1)}
-                    p1, p0 = phi_at(cf, 1, q[1], b), phi_at(cf, 0, q[0], b)
-                    e1, e0 = p1 - Dm @ (W @ p1), p0 - Dm @ (W @ p0)
-                    se, cs = _se(w * (-e1 / f[1] + e0 / f[0]), g, G)
-                    recs.append(dict(pid=pid, tau=tau, estimate=q[1] - q[0], se=se, **diag))
-                    mult["local"].append(cs / se)
-                recD = None
-                if local_dist_threshold is not None:
-                    p1 = phi_at(cf, 1, local_dist_threshold, b)
-                    p0 = phi_at(cf, 0, local_dist_threshold, b)
-                    dl = p1 - p0
-                    se, cs = _se(w * (dl - Dm @ (W @ dl)), g, G)
-                    recD = dict(pid=pid, estimate=w @ dl, se=se, **diag)
-                    mult["localD"].append(cs / se)
-                if local_bootstrap:
-                    mask = kern > 0
-                    rows, P1 = phi_matrix(cf, 1, mask, ybg, b)
-                    _, P0 = phi_matrix(cf, 0, mask, ybg, b)
-                    Dr = Dm[rows]
-                    kx = kern[rows][None, :] * xi[:, g[rows]]
-                    Mb = np.einsum("bi,ij,ik->bjk", kx, Dr, Dr)
-                    wst = (np.linalg.pinv(Mb)[:, 0, :] @ Dr.T) * kx
-                    th = []
-                    for P in (P1, P0):
-                        F = np.clip(np.maximum.accumulate(wst @ P, axis=1), 0, 1)
-                        th.append(invert_rows(ybg, F, local_taus))
-                    th = th[0] - th[1]
-                    seb = np.maximum(th.std(0, ddof=1), 1e-12)
-                    maxdev["local"] = np.maximum(maxdev["local"], (np.abs(th - th.mean(0)) / seb).max(1))
-                    for rec, s_ in zip(recs, seb):
-                        rec["se"] = float(s_)
-                    if recD is not None:
-                        Db = wst @ dl[rows]
-                        recD["se"] = float(max(Db.std(ddof=1), 1e-12))
-                        maxdev["localD"] = np.maximum(maxdev["localD"], np.abs(Db - Db.mean()) / recD["se"])
-                res["local"] += recs
-                if recD is not None:
-                    res["localD"].append(recD)
+        # local surfaces
+        for pid, s0 in enumerate(pts):
+            w, W, Dm, kern = _local_weights(S, s0, h)
+            idx = np.where(kern > 0)[0]
+            n_eff = float(1 / np.sum(w ** 2))
+            curl = {t: cdf_curves(cf, w, t, ygrid, b) for t in (0, 1)}
+            lcols = []
+            for tau in local_taus:
+                q = {t: invert_curve(ygrid, curl[t]["drs"], tau) for t in (0, 1)}
+                f = {t: max(np.interp(q[t], ygrid, curl[t]["dens"]), 1e-8) for t in (0, 1)}
+                p1, p0 = phi_at(cf, 1, q[1], b), phi_at(cf, 0, q[0], b)
+                e1, e0 = p1 - Dm @ (W @ p1), p0 - Dm @ (W @ p0)    # centred at F(. | S_i)
+                v = w * (-e1 / f[1] + e0 / f[0])
+                se = _se(v)
+                res["local"].append(dict(pid=pid, tau=tau, estimate=q[1] - q[0], se=se, n_eff=n_eff))
+                lcols.append(v[idx] / se)
+            blocks["local"].append((idx, np.column_stack(lcols)))
+            if local_dist_threshold is not None:
+                p1 = phi_at(cf, 1, local_dist_threshold, b)
+                p0 = phi_at(cf, 0, local_dist_threshold, b)
+                dl = p1 - p0
+                v = w * (dl - Dm @ (W @ dl))
+                se = _se(v)
+                res["localD"].append(dict(pid=pid, estimate=w @ dl, se=se, n_eff=n_eff))
+                blocks["localD"].append((idx, (v[idx] / se)[:, None]))
 
-        xi_m = rng.standard_normal((n_multiplier, G))
-        crit = {}
-        for key, rows_ in mult.items():
-            if rows_:
-                M = np.vstack(rows_)
-                crit[key] = float(np.quantile(np.abs(xi_m @ M.T).max(1), 0.95))
-        if len(pts) and local_bootstrap:
-            for key in ("local", "localD"):
-                crit[key] = float(np.quantile(maxdev[key], 0.95))
-        crits.append(crit)
+        crits.append({k: _multiplier_crit(bl, n, n_multiplier, rng) for k, bl in blocks.items() if bl})
         for k in out:
             out[k].append(res[k])
         if verbose:
@@ -432,8 +416,8 @@ def fit_spatial_qte(y, treatment, X, coords, *, groups=None, weights=None,
             locD.insert(0, "x", back[locD.pid, 0])
             locD["threshold"] = local_dist_threshold
 
-    settings = dict(n=n, n_groups=G, learner=learner, n_splits=n_splits, n_folds=n_folds, b=b,
+    settings = dict(n=n, learner=learner, n_splits=n_splits, n_folds=n_folds, b=b,
                     bandwidth=bandwidth, grid_step=grid_step, lam_ps=lam_ps, lam_out=lam_out,
-                    critical_values=crit, local_bootstrap=local_bootstrap,
-                    n_local_points=len(pts), seconds=round(time.time() - t_start, 1))
+                    critical_values=crit, n_local_points=len(pts),
+                    seconds=round(time.time() - t_start, 1))
     return SpatialQTEResult(glob, mean, dist, loc, locD, settings)
